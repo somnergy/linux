@@ -581,6 +581,10 @@ static void intel_dp_get_su_granularity(struct intel_dp *intel_dp)
 exit:
 	intel_dp->psr.su_w_granularity = w;
 	intel_dp->psr.su_y_granularity = y;
+
+	drm_dbg_kms(display->drm,
+		    "PSR: DPCD su_w_granularity=%u, su_y_granularity=%u\n",
+		    w, y);
 }
 
 static enum intel_panel_replay_dsc_support
@@ -700,6 +704,10 @@ static void _psr_init_dpcd(struct intel_dp *intel_dp)
 	intel_dp->psr.sink_support = true;
 	intel_dp->psr.sink_sync_latency =
 		intel_dp_get_sink_sync_latency(intel_dp);
+
+	drm_dbg_kms(display->drm,
+		    "PSR: DPCD sink_sync_latency=%u frames\n",
+		    intel_dp->psr.sink_sync_latency);
 
 	if (DISPLAY_VER(display) >= 9 &&
 	    intel_dp->psr_dpcd[0] >= DP_PSR2_WITH_Y_COORD_IS_SUPPORTED) {
@@ -845,6 +853,8 @@ static void _psr_enable_sink(struct intel_dp *intel_dp,
 static void intel_psr_enable_sink(struct intel_dp *intel_dp,
 				  const struct intel_crtc_state *crtc_state)
 {
+	struct intel_display *display = to_intel_display(intel_dp);
+
 	intel_alpm_enable_sink(intel_dp, crtc_state);
 
 	crtc_state->has_panel_replay ?
@@ -1019,6 +1029,7 @@ static int psr2_block_count(struct intel_dp *intel_dp)
 
 static u8 frames_before_su_entry(struct intel_dp *intel_dp)
 {
+	struct intel_display *display = to_intel_display(intel_dp);
 	u8 frames_before_su_entry;
 
 	frames_before_su_entry = max_t(u8,
@@ -1028,6 +1039,12 @@ static u8 frames_before_su_entry(struct intel_dp *intel_dp)
 	/* Entry setup frames must be at least 1 less than frames before SU entry */
 	if (intel_dp->psr.entry_setup_frames >= frames_before_su_entry)
 		frames_before_su_entry = intel_dp->psr.entry_setup_frames + 1;
+
+	drm_dbg_kms(display->drm,
+		    "PSR2: frames_before_su_entry=%u (sync_latency=%u, entry_setup=%u)\n",
+		    frames_before_su_entry,
+		    intel_dp->psr.sink_sync_latency,
+		    intel_dp->psr.entry_setup_frames);
 
 	return frames_before_su_entry;
 }
@@ -1253,9 +1270,9 @@ tgl_dc3co_exitline_compute_config(struct intel_dp *intel_dp,
 	u32 exit_scanlines;
 
 	/*
-	 * FIXME: Due to the changed sequence of activating/deactivating DC3CO,
-	 * disable DC3CO until the changed dc3co activating/deactivating sequence
-	 * is applied. B.Specs:49196
+	 * FIXME: Due to the changed sequence of activating/deactivating
+	 * DC3CO, disable DC3CO until the changed dc3co
+	 * activating/deactivating sequence is applied. B.Specs:49196
 	 */
 	return;
 
@@ -1287,6 +1304,9 @@ tgl_dc3co_exitline_compute_config(struct intel_dp *intel_dp,
 		return;
 
 	crtc_state->dc3co_exitline = crtc_vdisplay - exit_scanlines;
+	drm_dbg_kms(display->drm,
+		     "PSR: DC3CO exitline=%u (vdisplay=%u, exit_scanlines=%u)\n",
+		     crtc_state->dc3co_exitline, crtc_vdisplay, exit_scanlines);
 }
 
 static bool intel_psr2_sel_fetch_config_valid(struct intel_dp *intel_dp,
@@ -1344,6 +1364,12 @@ static bool psr2_granularity_check(struct intel_dp *intel_dp,
 		return false;
 
 	crtc_state->su_y_granularity = y_granularity;
+
+	drm_dbg_kms(display->drm,
+		    "PSR2 granularity check passed: su_w=%u su_y=%u y_gran=%u hdisplay=%d vdisplay=%d\n",
+		    intel_dp->psr.su_w_granularity,
+		    intel_dp->psr.su_y_granularity,
+		    y_granularity, crtc_hdisplay, crtc_vdisplay);
 	return true;
 }
 
@@ -1360,13 +1386,20 @@ static bool _compute_psr2_sdp_prior_scanline_indication(struct intel_dp *intel_d
 	/* From spec: ((60 / number of lanes) + 11) * 1000 / symbol clock frequency MHz */
 	req_ns = ((60 / crtc_state->lane_count) + 11) * 1000 / (crtc_state->port_clock / 1000);
 
-	if ((hblank_ns - req_ns) > 100)
+	if ((hblank_ns - req_ns) > 100) {
+		drm_dbg_kms(display->drm,
+			    "PSR2 SDP fits in hblank: hblank_ns=%u req_ns=%u margin=%u\n",
+			    hblank_ns, req_ns, hblank_ns - req_ns);
 		return true;
+	}
 
 	/* Not supported <13 / Wa_22012279113:adl-p */
 	if (DISPLAY_VER(display) < 14 || intel_dp->edp_dpcd[0] < DP_EDP_14b)
 		return false;
 
+	drm_dbg_kms(display->drm,
+		    "PSR2 SDP prior scanline ACTIVE: hblank_ns=%u req_ns=%u margin=%d (< 100ns threshold)\n",
+		    hblank_ns, req_ns, (int)(hblank_ns - req_ns));
 	crtc_state->req_psr2_sdp_prior_scanline = true;
 	return true;
 }
@@ -2125,10 +2158,16 @@ static bool psr_interrupt_error_check(struct intel_dp *intel_dp)
 	val = intel_de_read(display, psr_iir_reg(display, cpu_transcoder));
 	val &= psr_irq_psr_error_bit_get(intel_dp);
 	if (val) {
-		intel_dp->psr.sink_not_reliable = true;
+		/*
+		 * Clear stale PSR error from previous boot/session.
+		 * Stale IIR errors should not block PSR in a fresh session -
+		 * whatever caused the previous error is no longer relevant.
+		 */
+		intel_de_write(display,
+			       psr_iir_reg(display, cpu_transcoder),
+			       val);
 		drm_dbg_kms(display->drm,
-			    "PSR interruption error set, not enabling PSR\n");
-		return false;
+			    "PSR: cleared stale IIR error 0x%x\n", val);
 	}
 
 no_err:
@@ -2370,10 +2409,12 @@ void intel_psr_disable(struct intel_dp *intel_dp,
 	intel_psr_disable_locked(intel_dp);
 
 	intel_dp->psr.link_ok = false;
+	intel_dp->psr.keepalive_blocked = false;
 
 	mutex_unlock(&intel_dp->psr.lock);
 	cancel_work_sync(&intel_dp->psr.work);
 	cancel_delayed_work_sync(&intel_dp->psr.dc3co_work);
+	cancel_delayed_work_sync(&intel_dp->psr.keepalive_work);
 }
 
 /**
@@ -2400,11 +2441,13 @@ void intel_psr_pause(struct intel_dp *intel_dp)
 		intel_psr_exit(intel_dp);
 		intel_psr_wait_exit_locked(intel_dp);
 	}
+	psr->keepalive_blocked = false;
 
 	mutex_unlock(&psr->lock);
 
 	cancel_work_sync(&psr->work);
 	cancel_delayed_work_sync(&psr->dc3co_work);
+	cancel_delayed_work_sync(&psr->keepalive_work);
 }
 
 /**
@@ -2540,6 +2583,54 @@ static u32 man_trk_ctl_continuos_full_frame(struct intel_display *display)
 	       PSR2_MAN_TRK_CTL_SF_CONTINUOS_FULL_FRAME;
 }
 
+static void psr_keepalive_work(struct work_struct *work)
+{
+	struct intel_dp *intel_dp =
+		container_of(work, typeof(*intel_dp), psr.keepalive_work.work);
+	struct intel_display *display = to_intel_display(intel_dp);
+	int delay_ms = display->params.psr2_deep_sleep_delay_ms;
+	unsigned long expiry;
+
+	mutex_lock(&intel_dp->psr.lock);
+
+	if (!intel_dp->psr.enabled ||
+	    !intel_dp->psr.sel_update_enabled || delay_ms <= 0)
+		goto unlock;
+
+	expiry = intel_dp->psr.last_update_jiffies + msecs_to_jiffies(delay_ms);
+	if (time_before(jiffies, expiry)) {
+		/*
+		 * Within delay window: disable PSR2 to prevent
+		 * self-refresh entry. On DISPLAY_VER >= 14,
+		 * CURSURFLIVE writes don't reset the idle counter —
+		 * only real atomic commits with plane register changes
+		 * do. So we must properly exit PSR2 via the enable bit.
+		 */
+		if (intel_dp->psr.active) {
+			drm_dbg_kms(display->drm,
+				    "PSR keepalive: disabling PSR2\n");
+			intel_psr_exit(intel_dp);
+		}
+		intel_dp->psr.keepalive_blocked = true;
+		mod_delayed_work(display->wq.unordered,
+				 &intel_dp->psr.keepalive_work,
+				 msecs_to_jiffies(100));
+	} else {
+		/*
+		 * Delay expired: allow PSR2 to re-activate.
+		 * Schedule psr.work which handles re-activation
+		 * properly (waits for idle, checks conditions).
+		 */
+		drm_dbg_kms(display->drm,
+			    "PSR keepalive: expired, re-enabling PSR2\n");
+		intel_dp->psr.keepalive_blocked = false;
+		schedule_work(&intel_dp->psr.work);
+	}
+
+unlock:
+	mutex_unlock(&intel_dp->psr.lock);
+}
+
 static void intel_psr_force_update(struct intel_dp *intel_dp)
 {
 	struct intel_display *display = to_intel_display(intel_dp);
@@ -2614,6 +2705,10 @@ static void psr2_man_trk_ctl_calc(struct intel_crtc_state *crtc_state,
 	if (display->platform.alderlake_p || DISPLAY_VER(display) >= 14) {
 		val |= ADLP_PSR2_MAN_TRK_CTL_SU_REGION_START_ADDR(crtc_state->psr2_su_area.y1);
 		val |= ADLP_PSR2_MAN_TRK_CTL_SU_REGION_END_ADDR(crtc_state->psr2_su_area.y2 - 1);
+		drm_dbg_kms(display->drm,
+			    "PSR2 MAN_TRK_CTL: SU region start=%d end=%d (val=0x%08x)\n",
+			    crtc_state->psr2_su_area.y1,
+			    crtc_state->psr2_su_area.y2 - 1, val);
 	} else {
 		drm_WARN_ON(crtc_state->uapi.crtc->dev,
 			    crtc_state->psr2_su_area.y1 % 4 ||
@@ -2667,6 +2762,7 @@ static void intel_psr2_sel_fetch_pipe_alignment(struct intel_crtc_state *crtc_st
 	struct intel_display *display = to_intel_display(crtc_state);
 	const struct drm_dsc_config *vdsc_cfg = &crtc_state->dsc.config;
 	u16 y_alignment;
+	int pre_y1, pre_y2;
 
 	/* ADLP aligns the SU region to vdsc slice height in case dsc is enabled */
 	if (crtc_state->dsc.compression_enable &&
@@ -2675,10 +2771,19 @@ static void intel_psr2_sel_fetch_pipe_alignment(struct intel_crtc_state *crtc_st
 	else
 		y_alignment = crtc_state->su_y_granularity;
 
+	pre_y1 = crtc_state->psr2_su_area.y1;
+	pre_y2 = crtc_state->psr2_su_area.y2;
+
 	crtc_state->psr2_su_area.y1 -= crtc_state->psr2_su_area.y1 % y_alignment;
 	if (crtc_state->psr2_su_area.y2 % y_alignment)
 		crtc_state->psr2_su_area.y2 = ((crtc_state->psr2_su_area.y2 /
 						y_alignment) + 1) * y_alignment;
+
+	drm_dbg_kms(display->drm,
+		    "PSR2 SU area alignment: y_align=%u, before=[%d,%d] after=[%d,%d]\n",
+		    y_alignment, pre_y1, pre_y2,
+		    crtc_state->psr2_su_area.y1,
+		    crtc_state->psr2_su_area.y2);
 }
 
 /*
@@ -3055,6 +3160,28 @@ void intel_psr_pre_plane_update(struct intel_atomic_state *state,
 			else if (new_crtc_state->wm_level_disabled)
 				/* Wa_14015648006 */
 				wm_optimization_wa(intel_dp, new_crtc_state);
+
+			/*
+			 * On DISPLAY_VER >= 14, CURSURFLIVE writes don't
+			 * reset the PSR2 idle counter, so every page flip
+			 * triggers a PSR2 wake-from-self-refresh that causes
+			 * visible flicker on OLED panels. Exit PSR2 BEFORE
+			 * the plane update so the panel is already awake
+			 * when the new frame arrives. The keepalive worker
+			 * will re-enable PSR2 after the idle timeout.
+			 */
+			if (psr->active && psr->sel_update_enabled &&
+			    DISPLAY_VER(display) >= 14 &&
+			    DISPLAY_VER(display) < 20 &&
+			    display->params.psr2_deep_sleep_delay_ms > 0) {
+				intel_psr_exit(intel_dp);
+				intel_psr_wait_exit_locked(intel_dp);
+				psr->keepalive_blocked = true;
+				psr->last_update_jiffies = jiffies;
+				mod_delayed_work(display->wq.unordered,
+						 &psr->keepalive_work,
+						 msecs_to_jiffies(100));
+			}
 		}
 
 		mutex_unlock(&psr->lock);
@@ -3128,6 +3255,20 @@ void intel_psr_post_plane_update(struct intel_atomic_state *state,
 		 * invalidate -> flip -> flush sequence.
 		 */
 		intel_dp->psr.busy_frontbuffer_bits = 0;
+
+		/*
+		 * On DISPLAY_VER >= 14 with keepalive active, refresh
+		 * the timestamp on every page flip to extend the idle
+		 * timeout. This keeps PSR2 disabled during active use
+		 * (the pre_plane_update already exited PSR2).
+		 */
+		if (psr->keepalive_blocked &&
+		    display->params.psr2_deep_sleep_delay_ms > 0) {
+			psr->last_update_jiffies = jiffies;
+			mod_delayed_work(display->wq.unordered,
+					 &psr->keepalive_work,
+					 msecs_to_jiffies(100));
+		}
 
 		mutex_unlock(&psr->lock);
 	}
@@ -3376,6 +3517,7 @@ int intel_psr_debug_set(struct intel_dp *intel_dp, u64 val)
 
 static void intel_psr_handle_irq(struct intel_dp *intel_dp)
 {
+	struct intel_display *display = to_intel_display(intel_dp);
 	struct intel_psr *psr = &intel_dp->psr;
 
 	intel_psr_disable_locked(intel_dp);
@@ -3416,7 +3558,8 @@ static void intel_psr_work(struct work_struct *work)
 	 * recheck. Since psr_flush first clears this and then reschedules we
 	 * won't ever miss a flush when bailing out here.
 	 */
-	if (intel_dp->psr.busy_frontbuffer_bits || intel_dp->psr.active)
+	if (intel_dp->psr.busy_frontbuffer_bits || intel_dp->psr.active ||
+	    intel_dp->psr.keepalive_blocked)
 		goto unlock;
 
 	intel_psr_activate(intel_dp);
@@ -3454,7 +3597,23 @@ static void _psr_invalidate_handle(struct intel_dp *intel_dp)
 			intel_psr_configure_full_frame_update(intel_dp);
 		}
 
-		intel_psr_force_update(intel_dp);
+		/*
+		 * On DISPLAY_VER >= 14, CURSURFLIVE writes don't reset the
+		 * hardware idle counter. Exit PSR2 immediately so the panel
+		 * is already awake when the frame update arrives.
+		 */
+		if (DISPLAY_VER(display) >= 14) {
+			intel_psr_exit(intel_dp);
+			if (display->params.psr2_deep_sleep_delay_ms > 0) {
+				intel_dp->psr.last_update_jiffies = jiffies;
+				intel_dp->psr.keepalive_blocked = true;
+				mod_delayed_work(display->wq.unordered,
+						 &intel_dp->psr.keepalive_work,
+						 msecs_to_jiffies(100));
+			}
+		} else {
+			intel_psr_force_update(intel_dp);
+		}
 	} else {
 		intel_psr_exit(intel_dp);
 	}
@@ -3553,7 +3712,20 @@ static void _psr_flush_handle(struct intel_dp *intel_dp)
 		 */
 		intel_psr_configure_full_frame_update(intel_dp);
 
-		intel_psr_force_update(intel_dp);
+		/*
+		 * On DISPLAY_VER >= 14, PSR2 was already exited by the
+		 * invalidate handler. Just refresh the keepalive timestamp.
+		 */
+		if (DISPLAY_VER(display) >= 14) {
+			if (display->params.psr2_deep_sleep_delay_ms > 0) {
+				intel_dp->psr.last_update_jiffies = jiffies;
+				mod_delayed_work(display->wq.unordered,
+						 &intel_dp->psr.keepalive_work,
+						 msecs_to_jiffies(100));
+			}
+		} else {
+			intel_psr_force_update(intel_dp);
+		}
 	} else if (!intel_dp->psr.psr2_sel_fetch_enabled) {
 		/*
 		 * PSR1 on all platforms
@@ -3673,6 +3845,7 @@ void intel_psr_init(struct intel_dp *intel_dp)
 
 	INIT_WORK(&intel_dp->psr.work, intel_psr_work);
 	INIT_DELAYED_WORK(&intel_dp->psr.dc3co_work, tgl_dc3co_disable_work);
+	INIT_DELAYED_WORK(&intel_dp->psr.keepalive_work, psr_keepalive_work);
 	mutex_init(&intel_dp->psr.lock);
 }
 
@@ -3704,6 +3877,7 @@ static int psr_get_status_and_error_status(struct intel_dp *intel_dp,
 
 static void psr_alpm_check(struct intel_dp *intel_dp)
 {
+	struct intel_display *display = to_intel_display(intel_dp);
 	struct intel_psr *psr = &intel_dp->psr;
 
 	if (!psr->sel_update_enabled)

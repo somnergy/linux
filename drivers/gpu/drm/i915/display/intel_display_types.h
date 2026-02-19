@@ -1746,6 +1746,11 @@ struct intel_psr {
 	bool link_ok;
 	bool pkg_c_latency_used;
 
+	/* Keepalive: disable PSR2 during active use, re-enable on idle */
+	struct delayed_work keepalive_work;
+	unsigned long last_update_jiffies;
+	bool keepalive_blocked;
+
 	u8 active_non_psr_pipes;
 
 	const char *no_psr_reason;
