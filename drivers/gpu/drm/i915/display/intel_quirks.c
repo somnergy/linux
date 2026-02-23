@@ -251,6 +251,14 @@ static const struct intel_dpcd_quirk intel_dpcd_quirks[] = {
 		.sink_oui = SINK_OUI(0x38, 0xec, 0x11),
 		.hook = quirk_fw_sync_len,
 	},
+	/* Lenovo ThinkPad P1 Gen 8 with Samsung OLED */
+	{
+		.device = 0x7d51,
+		.subsystem_vendor = 0x17aa,
+		.subsystem_device = 0x234a,
+		.sink_oui = SINK_OUI(0x00, 0x12, 0xfb),
+		.hook = quirk_fw_sync_len,
+	},
 
 };
 
