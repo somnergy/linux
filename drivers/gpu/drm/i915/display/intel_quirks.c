@@ -256,7 +256,7 @@ static const struct intel_dpcd_quirk intel_dpcd_quirks[] = {
 		.device = 0x7d51,
 		.subsystem_vendor = 0x17aa,
 		.subsystem_device = 0x234a,
-		.sink_oui = SINK_OUI(0x00, 0x12, 0xfb),
+		.sink_oui = SINK_OUI(0x00, 0x00, 0x00),
 		.hook = quirk_fw_sync_len,
 	},
 

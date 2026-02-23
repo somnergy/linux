@@ -2243,6 +2243,19 @@ static void intel_psr_enable_locked(struct intel_dp *intel_dp,
 	intel_dp->psr.link_ok = true;
 
 	intel_psr_activate(intel_dp);
+
+	/*
+	 * On DISPLAY_VER 14-19 eDP with PSR2, target DC3CO instead of
+	 * DC5/DC6. When DC5/DC6 is targeted during PSR2 idle, the panel
+	 * enters DEEP_SLEEP which causes a visible luminance shift on
+	 * OLED panels. DC3CO keeps the panel in a lighter sleep state
+	 * (SLEEP/FAST_SLEEP) while still saving power by gating clocks.
+	 */
+	if (intel_dp->psr.sel_update_enabled &&
+	    DISPLAY_VER(display) >= 14 && DISPLAY_VER(display) < 20 &&
+	    intel_dp_is_edp(intel_dp))
+		intel_display_power_set_target_dc_state(display,
+							DC_STATE_EN_DC3CO);
 }
 
 static void intel_psr_exit(struct intel_dp *intel_dp)
@@ -2374,6 +2387,13 @@ static void intel_psr_disable_locked(struct intel_dp *intel_dp)
 	     IS_DISPLAY_VERx100_STEP(display, 3000, STEP_A0, STEP_B0)) &&
 	    !intel_dp->psr.panel_replay_enabled)
 		intel_dmc_block_pkgc(display, intel_dp->psr.pipe, false);
+
+	/* Restore DC5/DC6 targeting when disabling PSR2 with DC3CO */
+	if (intel_dp->psr.sel_update_enabled &&
+	    DISPLAY_VER(display) >= 14 && DISPLAY_VER(display) < 20 &&
+	    intel_dp_is_edp(intel_dp))
+		intel_display_power_set_target_dc_state(display,
+							DC_STATE_EN_UPTO_DC6);
 
 	intel_dp->psr.enabled = false;
 	intel_dp->psr.panel_replay_enabled = false;
@@ -3169,6 +3189,11 @@ void intel_psr_pre_plane_update(struct intel_atomic_state *state,
 			 * the plane update so the panel is already awake
 			 * when the new frame arrives. The keepalive worker
 			 * will re-enable PSR2 after the idle timeout.
+			 *
+			 * Note: With DC3CO targeted (VER 14-19 eDP), the
+			 * panel never reaches DEEP_SLEEP so flicker is
+			 * avoided without this keepalive. This remains as
+			 * an opt-in fallback via psr2_deep_sleep_delay_ms.
 			 */
 			if (psr->active && psr->sel_update_enabled &&
 			    DISPLAY_VER(display) >= 14 &&
@@ -4224,14 +4249,29 @@ void intel_psr_notify_vblank_enable_disable(struct intel_display *display,
 	}
 
 	/*
-	 * NOTE: intel_display_power_set_target_dc_state is used
-	 * only by PSR * code for DC3CO handling. DC3CO target
-	 * state is currently disabled in * PSR code. If DC3CO
-	 * is taken into use we need take that into account here
-	 * as well.
+	 * When DC3CO is targeted for PSR2 on VER 14-19 eDP,
+	 * restore to DC3CO instead of DC6 when vblank is disabled.
 	 */
-	intel_display_power_set_target_dc_state(display, enable ? DC_STATE_DISABLE :
-						DC_STATE_EN_UPTO_DC6);
+	if (enable) {
+		intel_display_power_set_target_dc_state(display,
+							DC_STATE_DISABLE);
+	} else {
+		u32 target = DC_STATE_EN_UPTO_DC6;
+
+		for_each_intel_encoder_with_psr(display->drm, encoder) {
+			struct intel_dp *intel_dp = enc_to_intel_dp(encoder);
+
+			if (intel_dp->psr.enabled &&
+			    intel_dp->psr.sel_update_enabled &&
+			    DISPLAY_VER(display) >= 14 &&
+			    DISPLAY_VER(display) < 20 &&
+			    intel_dp_is_edp(intel_dp)) {
+				target = DC_STATE_EN_DC3CO;
+				break;
+			}
+		}
+		intel_display_power_set_target_dc_state(display, target);
+	}
 }
 
 static void
